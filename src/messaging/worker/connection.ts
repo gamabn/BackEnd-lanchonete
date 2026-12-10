@@ -37,10 +37,30 @@ export async function connectLocalWhatsApp(
   loadAuth = loadPersistentAuth,
   observe?: (event: WorkerConnectionEvent) => void,
 ) {
-  const notify = (event: WorkerConnectionEvent) => { try { observe?.(event); } catch { /* UI observers cannot affect persistence. */ } };
+  const notify = (event: WorkerConnectionEvent) => {
+    try {
+      observe?.(event);
+    } catch {
+      /* UI observers cannot affect persistence. */
+    }
+  };
   if (config.realCheckoutEnabled && !persistentCheckout)
-    throw new BotDiagnosticError("configuration", "REAL_CHECKOUT_REQUIRED", "Checkout persistente obrigatório; inicialização interrompida.");
+    throw new BotDiagnosticError(
+      "configuration",
+      "REAL_CHECKOUT_REQUIRED",
+      "Checkout persistente obrigatório; inicialização interrompida.",
+    );
+
   const baileys = await atStage("esm_import", load);
+  const waVersion = await baileys.fetchLatestWaWebVersion({
+    timeout: 10000,
+  });
+
+  const version = waVersion.version;
+
+  log(
+    `[bot:version] WhatsApp Web: ${version.join(".")} | isLatest=${waVersion.isLatest}`,
+  );
   log("[bot:esm_import] OK — Baileys carregado.");
   const { state, saveCreds, flush } = await atStage("auth_load", () =>
     loadAuth(baileys, config.authDir),
@@ -66,14 +86,33 @@ export async function connectLocalWhatsApp(
   };
   const checkout = config.realCheckoutEnabled ? persistentCheckout : undefined;
   const menu = checkout
-    ? new ConversationMenu(undefined, undefined, undefined, undefined, undefined, undefined, checkout)
-    : new ConversationMenu(undefined, {
-        createInitialForWhatsApp: async () => ({ kind: "schema_unsupported" }),
-      }, {
-        load: (owner) => createAddressGateway().load(owner),
-        save: async () => ({ kind: "unsupported" }),
-      });
-  const processor = new LocalMessageProcessor(config.context, Date.now(), 10_000, menu);
+    ? new ConversationMenu(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        checkout,
+      )
+    : new ConversationMenu(
+        undefined,
+        {
+          createInitialForWhatsApp: async () => ({
+            kind: "schema_unsupported",
+          }),
+        },
+        {
+          load: (owner) => createAddressGateway().load(owner),
+          save: async () => ({ kind: "unsupported" }),
+        },
+      );
+  const processor = new LocalMessageProcessor(
+    config.context,
+    Date.now(),
+    10_000,
+    menu,
+  );
 
   let socket: WASocket | undefined, timer: NodeJS.Timeout | undefined;
 
@@ -103,10 +142,13 @@ export async function connectLocalWhatsApp(
       try {
         await observed;
         await flush();
-        await new Promise<void>(resolve => setImmediate(resolve));
+        await new Promise<void>((resolve) => setImmediate(resolve));
         // end/close may enqueue only keys.set, without another creds.update.
         await flush();
-      } catch (error) { authFailure ??= diagnostic(error, "auth_save"); throw authFailure; }
+      } catch (error) {
+        authFailure ??= diagnostic(error, "auth_save");
+        throw authFailure;
+      }
     } while (observed !== writes);
     if (authFailure) throw authFailure;
   }
@@ -135,9 +177,14 @@ export async function connectLocalWhatsApp(
         writes = writes.then(saveCreds);
         await drainAuth();
       } finally {
-        for (const current of sockets) current.ev.removeAllListeners("creds.update");
+        for (const current of sockets)
+          current.ev.removeAllListeners("creds.update");
         finish(authFailure ?? failure);
-        notify(authFailure ?? failure ? { state: "error", code: (authFailure ?? failure)!.code } : { state: "disconnected" });
+        notify(
+          (authFailure ?? failure)
+            ? { state: "error", code: (authFailure ?? failure)!.code }
+            : { state: "disconnected" },
+        );
       }
     })();
 
@@ -165,11 +212,15 @@ export async function connectLocalWhatsApp(
       timer = undefined;
       const pendingOpen = open();
       opening = pendingOpen;
-      void pendingOpen.catch((error) => {
-        log(formatDiagnostic(diagnostic(error, "socket")));
-        if (authFailure) void stop(authFailure).catch(() => {});
-        else schedule();
-      }).finally(() => { if (opening === pendingOpen) opening = undefined; });
+      void pendingOpen
+        .catch((error) => {
+          log(formatDiagnostic(diagnostic(error, "socket")));
+          if (authFailure) void stop(authFailure).catch(() => {});
+          else schedule();
+        })
+        .finally(() => {
+          if (opening === pendingOpen) opening = undefined;
+        });
     }, delay);
   }
   async function open() {
@@ -177,10 +228,12 @@ export async function connectLocalWhatsApp(
     await drainAuth();
 
     if (stopped) return;
-    for (const previous of sockets) previous.ev.removeAllListeners("creds.update");
+    for (const previous of sockets)
+      previous.ev.removeAllListeners("creds.update");
     sockets.clear();
 
-    const current = await atStage("socket", () =>
+    //===================================================================
+    /*  const current = await atStage("socket", () =>
       baileys.default({
         auth: state,
         version: [2, 3000, 1043857760],
@@ -191,7 +244,20 @@ export async function connectLocalWhatsApp(
         emitOwnEvents: false,
         shouldIgnoreJid: (jid) => !isIndividualJid(jid),
       }),
+    );*/
+    const current = await atStage("socket", () =>
+      baileys.default({
+        auth: state,
+        version,
+        logger: silent,
+        syncFullHistory: false,
+        shouldSyncHistoryMessage: () => false,
+        markOnlineOnConnect: false,
+        emitOwnEvents: false,
+        shouldIgnoreJid: (jid) => !isIndividualJid(jid),
+      }),
     );
+    //========================================================================
 
     log(
       "[bot:socket] OK — socket inicializado; aguardando eventos de conexão.",
@@ -202,11 +268,13 @@ export async function connectLocalWhatsApp(
 
     current.ev.on("chats.phoneNumberShare", ({ lid, jid }) => {
       if (stopped || current !== socket || !current.user?.id) return;
-      const recorded = processor.phoneResolver.recordShare(current.user.id, lid, jid);
-
-      process.stdout.write(
-        `[bot:phone_mapping] recebido=${recorded}\n`,
+      const recorded = processor.phoneResolver.recordShare(
+        current.user.id,
+        lid,
+        jid,
       );
+
+      process.stdout.write(`[bot:phone_mapping] recebido=${recorded}\n`);
     });
 
     current.ev.on("creds.update", () => {
@@ -218,7 +286,10 @@ export async function connectLocalWhatsApp(
       });
     });
 
-    if (stopped) { current.end(undefined); return; }
+    if (stopped) {
+      current.end(undefined);
+      return;
+    }
 
     current.ev.on("messages.upsert", (batch) => {
       if (stopped || current !== socket || !current.user?.id) return;
@@ -288,7 +359,9 @@ export async function connectLocalWhatsApp(
         ) {
           const failure = new BotDiagnosticError(
             "connection",
-            code === baileys.DisconnectReason.connectionReplaced ? "SESSION_REPLACED" : "REAUTH_REQUIRED",
+            code === baileys.DisconnectReason.connectionReplaced
+              ? "SESSION_REPLACED"
+              : "REAUTH_REQUIRED",
             code === baileys.DisconnectReason.connectionReplaced
               ? "Sessão substituída por outra conexão. Pare a outra instância antes de reiniciar; credenciais preservadas."
               : "Sessão recusada ou invalidada. Verifique os dispositivos vinculados e autorize novo pareamento em diretório separado se necessário; credenciais preservadas.",
@@ -299,7 +372,13 @@ export async function connectLocalWhatsApp(
       }
     });
   }
-  try { opening = open(); await opening; opening = undefined; }
-  catch (error) { await stop(diagnostic(error, "auth_load")).catch(() => {}); throw error; }
+  try {
+    opening = open();
+    await opening;
+    opening = undefined;
+  } catch (error) {
+    await stop(diagnostic(error, "auth_load")).catch(() => {});
+    throw error;
+  }
   return { stop, done };
 }
